@@ -117,22 +117,26 @@ class RedisFeatureStore:
             else:
                 missing_item_ids.append(iid)
 
-        keys_to_fetch = [f"feat:user:{user_id}"] + [
-            f"feat:item:{iid}" for iid in missing_item_ids
-        ]
-        raw_values = await self._client.mget(keys_to_fetch)
+        if not missing_item_ids:
+            raw_user = await self._client.get(f"feat:user:{user_id}")
+            raw_values = [raw_user]
+        else:
+            keys_to_fetch = [f"feat:user:{user_id}"] + [
+                f"feat:item:{iid}" for iid in missing_item_ids
+            ]
+            raw_values = await self._client.mget(keys_to_fetch)
 
         raw_user = raw_values[0]
         if raw_user is not None:
-            user_feat = UserOnlineFeatures(**orjson.loads(raw_user))
+            user_feat = UserOnlineFeatures.model_construct(**orjson.loads(raw_user))
         else:
-            user_feat = UserOnlineFeatures(user_id=user_id)
+            user_feat = UserOnlineFeatures.model_construct(user_id=user_id)
 
         for iid, raw_item in zip(missing_item_ids, raw_values[1:]):
             if raw_item is not None:
-                parsed = ItemOnlineFeatures(**orjson.loads(raw_item))
+                parsed = ItemOnlineFeatures.model_construct(**orjson.loads(raw_item))
             else:
-                parsed = ItemOnlineFeatures(item_id=iid)
+                parsed = ItemOnlineFeatures.model_construct(item_id=iid)
             cached_items[iid] = parsed
             self._item_cache[iid] = (now, parsed)
 

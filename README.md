@@ -54,16 +54,18 @@ flowchart LR
 
 ## Verified Local Benchmark & Test Results
 
-All results below were measured locally via `benchmarks/run_benchmarks.py` and `pytest` (`artifacts/benchmark_results.json`):
+All results below were measured locally via `benchmarks/run_benchmarks.py`, `benchmarks/http_load_test.py`, and `pytest` ([`artifacts/benchmark_results.json`](artifacts/benchmark_results.json), [`artifacts/http_benchmark_results.json`](artifacts/http_benchmark_results.json)):
 
 | Benchmark | Measured Result |
 | :--- | :--- |
-| **Streaming Event Serialization & Batching** (50,000 events, mocked broker stub) | **219,093.09 events/sec** (`0.2282s` total) |
-| **Baseline Ranker (`LogisticRegression`)** (8,000 validation rows) | `NDCG@5 = 0.67598`, `NDCG@10 = 0.73407`, `MRR@10 = 0.81664` |
-| **Hybrid K-Means + PyTorch Ranker** (8,000 validation rows) | `NDCG@5 = 0.77380`, `NDCG@10 = 0.79508`, `MRR@10 = 0.89568` (**+8.31% NDCG@10 lift**) |
-| **A/B Evaluation (2,000 sessions, 1,065 control / 934 treatment)** | `SRM passed` (`p = 0.00339`), NDCG@10 lift **+4.21%** (`CUPED +4.16%`, `p = 2.413e-04`), Decision: **`PROMOTE`** |
-| **Redis Feature Fetch (`MGET`, 50 items + 1 user, `fakeredis` backend)** | **p50 = 0.185 ms**, **p99 = 0.673 ms** |
-| **FastAPI `/v1/rank` End-to-End Latency** (1,000 requests @ concurrency 32, single-process ASGI) | **p50 = 2.775 ms**, **p95 = 5.398 ms**, **p99 = 6.235 ms** (`255.66 TPS` single-process) |
+| **Streaming Event Serialization & Batching** (50,000 events, mocked broker stub) | **96,728.02 events/sec** (`0.5169s` total) |
+| **V1 Baseline Ranker (`LogisticRegression`)** (16,000 validation rows) | `NDCG@5 = 0.48136`, `NDCG@10 = 0.54165`, `MRR@10 = 0.72108` |
+| **V2 Hybrid K-Means + PyTorch Listwise Ranker** (16,000 validation rows) | `NDCG@5 = 0.66507`, `NDCG@10 = 0.69704`, `MRR@10 = 0.81749` (**+28.69% NDCG@10 lift**) |
+| **A/B Evaluation (640 held-out sessions, 350 control / 290 treatment)** | `SRM passed` (`p = 0.017706`), NDCG@10 lift **+23.36%** (`CUPED +23.26%`, `p = 4.316e-12`), Decision: **`PROMOTE`** |
+| **Redis Feature Fetch (`MGET`/`GET`, `fakeredis` backend)** | **p50 = 0.319 ms**, **p99 = 1.145 ms** |
+| **Model Inference (`HybridInferenceEngine` BLAS + K-Means cache)** | **p50 = 0.454 ms**, **p99 = 6.258 ms** |
+| **FastAPI `/v1/rank` Single-Process ASGI Latency** (1,000 reqs @ concurrency 32) | **p50 = 1.042 ms**, **p95 = 5.249 ms**, **p99 = 6.579 ms** (`300.79 TPS`) |
+| **Multi-Replica HTTP Load Test** (14 `uvicorn` replicas, 30,000 reqs, 0 errors, Windows) | **2,545.06 TPS**, **p50 = 11.493 ms**, **p95 = 26.968 ms**, **p99 = 37.194 ms** |
 | **Test Suite (`pytest tests/ -v`)** | **12 passed, 1 skipped** (Windows local Spark JVM test runs in Ubuntu CI/Docker) |
 
 ---
@@ -75,8 +77,11 @@ All results below were measured locally via `benchmarks/run_benchmarks.py` and `
 pip install -r requirements.txt
 pip install -e .
 
-# Train models and run full benchmark suite
+# Train models and run core benchmarks
 python benchmarks/run_benchmarks.py
+
+# Run multi-replica HTTP load test (30,000 /v1/rank requests)
+python benchmarks/http_load_test.py
 
 # Run unit and integration tests
 pytest tests/ -v

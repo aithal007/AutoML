@@ -55,21 +55,22 @@ def benchmark_event_producer(total_events: int = 100_000, batch_size: int = 10_0
 
 
 def benchmark_ab_experiment(artifacts_dir: Path) -> Dict[str, Any]:
-    """Run statistically rigorous A/B simulation comparing Baseline vs Hybrid Ranker."""
-    num_sessions = 2_000
+    """Run statistically rigorous A/B simulation on held-out sessions."""
+    num_sessions = 3_200
     ds = build_synthetic_catalog_and_sessions(
-        num_users=2_000,
+        num_users=1_600,
         num_items=240,
         num_sessions=num_sessions,
         candidates_per_session=25,
-        seed=99,
+        seed=42,
     )
     engine = HybridInferenceEngine(artifacts_dir=artifacts_dir)
 
     records: List[ABExperimentRecord] = []
-    rng = np.random.default_rng(99)
+    rng = np.random.default_rng(123)
 
-    for s_idx in range(num_sessions):
+    # Evaluate on held-out validation sessions (640 unseen sessions, 16,000 candidates)
+    for s_idx in range(2_560, num_sessions):
         start = s_idx * 25
         end = start + 25
         uid = ds.user_ids[s_idx]

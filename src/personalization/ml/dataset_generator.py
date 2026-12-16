@@ -143,32 +143,43 @@ def build_synthetic_catalog_and_sessions(
     dwell_ratio = np.minimum(user_vecs[:, 5] / (item_vecs[:, 4] + 1e-4), 3.0) / 3.0
     cross_vecs = np.stack([matched_aff, ctr_prod, dwell_ratio], axis=1).astype(np.float32)
 
-    # Ground-truth latent utility combining nonlinear persona-context interactions
     u_persona = user_personas[row_user_idx]
     i_persona = item_personas[row_item_idx]
-    exact_persona_match = (u_persona == i_persona).astype(np.float32)
-    secondary_match = ((u_persona + 3) % 8 == i_persona).astype(np.float32)
 
-    # Nonlinear context-persona interactions (morning news/finance, evening entertainment/gaming)
-    morning_boost = ((row_hour >= 7) & (row_hour <= 10) & np.isin(row_cat, [0, 3])).astype(np.float32)
-    evening_boost = ((row_hour >= 20) & (row_hour <= 23) & np.isin(row_cat, [4, 7])).astype(np.float32)
-    wifi_dwell_boost = ((row_network == 2) & (item_vecs[:, 4] > 0.75)).astype(np.float32)
+    # Nonlinear context-persona interactions:
+    # Each persona shifts preferred topics across morning commute, workday, and evening leisure
+    morning_mask = (row_hour >= 6) & (row_hour <= 10)
+    workday_mask = (row_hour >= 11) & (row_hour <= 18)
+    evening_mask = (row_hour >= 19) | (row_hour <= 5)
+
+    # Time-conditioned target persona for each user segment
+    active_target_persona = np.where(
+        morning_mask,
+        (u_persona + 1) % num_personas,
+        np.where(workday_mask, u_persona, (u_persona + 4) % num_personas),
+    )
+    exact_persona_match = (u_persona == i_persona).astype(np.float32)
+    contextual_persona_match = (active_target_persona == i_persona).astype(np.float32)
+    secondary_match = ((u_persona + 3) % num_personas == i_persona).astype(np.float32)
+
+    wifi_dwell_boost = ((row_network == 2) & (item_vecs[:, 4] > 0.72)).astype(np.float32)
     flagship_tech_boost = ((row_device == 2) & (row_cat == 1)).astype(np.float32)
+    low_net_short_boost = ((row_network == 0) & (item_vecs[:, 4] < 0.72)).astype(np.float32)
 
     emb_dot = np.sum(user_vecs[:, 8:16] * item_vecs[:, 7:15], axis=1)
     true_utility = (
-        2.8 * exact_persona_match
-        + 1.2 * secondary_match
-        + 1.6 * matched_aff
-        + 1.0 * emb_dot
-        + 1.4 * morning_boost
-        + 1.4 * evening_boost
-        + 0.8 * wifi_dwell_boost
+        1.0 * exact_persona_match
+        + 2.4 * contextual_persona_match
+        + 0.9 * secondary_match
+        + 0.9 * matched_aff
+        + 0.6 * emb_dot
+        + 1.0 * wifi_dwell_boost
         + 0.9 * flagship_tech_boost
-        + 0.6 * item_vecs[:, 1]  # freshness
-        + 0.5 * item_vecs[:, 6]  # quality
-        - 3.0
-        + rng.normal(0.0, 0.3, size=total_rows)
+        + 0.8 * low_net_short_boost
+        + 0.5 * item_vecs[:, 1]  # freshness
+        + 0.4 * item_vecs[:, 6]  # quality
+        - 2.5
+        + rng.normal(0.0, 0.25, size=total_rows)
     )
 
     prob = 1.0 / (1.0 + np.exp(-true_utility))

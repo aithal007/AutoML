@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import time
 import uuid
 from contextlib import asynccontextmanager
 from typing import Dict, List
 
-from fastapi import FastAPI, HTTPException, Response
+import orjson
+from fastapi import FastAPI, HTTPException, Request, Response
 from prometheus_client import CONTENT_TYPE_LATEST, Counter, Histogram, generate_latest
 
 from personalization.ab_testing.experiment_engine import assign_variant, evaluate_experiment
@@ -30,6 +32,10 @@ REQUEST_COUNT = Counter(
     "Total ranking requests",
     ["variant"],
 )
+_REQ_COUNT_CONTROL = REQUEST_COUNT.labels(variant="control")
+_REQ_COUNT_TREATMENT = REQUEST_COUNT.labels(variant="treatment")
+_REQ_PREFIX = uuid.uuid4().hex[:20]
+_REQ_SEQ = itertools.count(1)
 REQUEST_LATENCY = Histogram(
     "personalization_rank_latency_ms",
     "End-to-end ranking latency in milliseconds",
@@ -96,50 +102,68 @@ async def metrics() -> Response:
 
 
 @app.post("/v1/rank", response_model=RankResponse)
-async def rank_content(req: RankRequest) -> RankResponse:
+async def rank_content(request: Request) -> Response:
     t_start = time.perf_counter()
+    raw_body = await request.body()
+    try:
+        data = orjson.loads(raw_body)
+        user_id = str(data["user_id"])
+        candidate_item_ids = data.get("candidate_item_ids")
+        top_k = int(data.get("top_k", 10))
+        device_tier = int(data.get("device_tier", 1))
+        network_type = int(data.get("network_type", 2))
+        hour_of_day = int(data.get("hour_of_day", 12))
+        force_variant = data.get("force_variant")
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=f"Invalid RankRequest payload: {exc}") from exc
 
-    variant = req.force_variant or assign_variant(
-        user_id=req.user_id,
+    variant = force_variant or assign_variant(
+        user_id=user_id,
         experiment_id=settings.experiment_id,
         treatment_ratio=settings.traffic_split_treatment,
     )
-    candidate_ids = req.candidate_item_ids or state.engine.default_candidate_ids(
-        settings.candidate_pool_size
-    )
-
-    user_feat, item_feats, redis_ms = await state.feature_store.get_user_and_items(
-        user_id=req.user_id,
-        item_ids=candidate_ids,
-    )
+    if candidate_item_ids is None:
+        candidate_ids = state.engine.default_candidate_ids(settings.candidate_pool_size)
+        user_feat, item_feats, redis_ms = await state.feature_store.get_user_and_items(
+            user_id=user_id,
+            item_ids=candidate_ids,
+        )
+    else:
+        user_feat, item_feats, redis_ms = await state.feature_store.get_user_and_items(
+            user_id=user_id,
+            item_ids=candidate_item_ids,
+        )
 
     t_inf0 = time.perf_counter()
-    ranked = state.engine.rank(
+    ranked = state.engine.rank_raw(
         user=user_feat,
         items=item_feats,
-        device_tier=req.device_tier,
-        network_type=req.network_type,
-        hour_of_day=req.hour_of_day,
+        device_tier=device_tier,
+        network_type=network_type,
+        hour_of_day=hour_of_day,
         variant=variant,
-        top_k=req.top_k,
+        top_k=top_k,
     )
     inference_ms = (time.perf_counter() - t_inf0) * 1000.0
     total_ms = (time.perf_counter() - t_start) * 1000.0
 
-    REQUEST_COUNT.labels(variant=variant).inc()
+    (_REQ_COUNT_TREATMENT if variant == "treatment" else _REQ_COUNT_CONTROL).inc()
     REQUEST_LATENCY.observe(total_ms)
     REDIS_LATENCY.observe(redis_ms)
 
-    return RankResponse(
-        request_id=uuid.uuid4().hex,
-        user_id=req.user_id,
-        experiment_id=settings.experiment_id,
-        variant=variant,
-        items=ranked,
-        redis_fetch_ms=round(redis_ms, 3),
-        inference_ms=round(inference_ms, 3),
-        total_latency_ms=round(total_ms, 3),
+    payload = orjson.dumps(
+        {
+            "request_id": f"{_REQ_PREFIX}{next(_REQ_SEQ):012x}",
+            "user_id": user_id,
+            "experiment_id": settings.experiment_id,
+            "variant": variant,
+            "items": ranked,
+            "redis_fetch_ms": round(redis_ms, 3),
+            "inference_ms": round(inference_ms, 3),
+            "total_latency_ms": round(total_ms, 3),
+        }
     )
+    return Response(content=payload, media_type="application/json")
 
 
 @app.post("/v1/events")

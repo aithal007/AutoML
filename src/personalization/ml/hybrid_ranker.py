@@ -125,29 +125,34 @@ class HybridClusterPipeline:
         self.cluster_affinity_prior = sums / counts
         return self
 
+    def transform_users(self, user_vecs: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Compute (u_ids, u_min_dist, u_soft) for a batch of unique users."""
+        u_scaled = self.user_scaler.transform(user_vecs)
+        u_dists = self.user_kmeans.transform(u_scaled).astype(np.float32)
+        u_ids = np.argmin(u_dists, axis=1).astype(np.int64)
+        u_min_dist = np.min(u_dists, axis=1, keepdims=True)
+        u_soft = np.exp(-u_dists * 0.5)
+        u_soft /= np.sum(u_soft, axis=1, keepdims=True) + 1e-8
+        return u_ids, u_min_dist, u_soft
+
+    def transform_items(self, item_vecs: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Compute (i_ids, i_min_dist, i_soft) for candidate items (cacheable)."""
+        i_scaled = self.item_scaler.transform(item_vecs)
+        i_dists = self.item_kmeans.transform(i_scaled).astype(np.float32)
+        i_ids = np.argmin(i_dists, axis=1).astype(np.int64)
+        i_min_dist = np.min(i_dists, axis=1, keepdims=True)
+        i_soft = np.exp(-i_dists * 0.5)
+        i_soft /= np.sum(i_soft, axis=1, keepdims=True) + 1e-8
+        return i_ids, i_min_dist, i_soft
+
     def transform(
         self,
         user_vecs: np.ndarray,
         item_vecs: np.ndarray,
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Return (user_cluster_ids, item_cluster_ids, cluster_distance_and_prior_feats)."""
-        u_scaled = self.user_scaler.transform(user_vecs)
-        i_scaled = self.item_scaler.transform(item_vecs)
-
-        u_dists = self.user_kmeans.transform(u_scaled).astype(np.float32)
-        i_dists = self.item_kmeans.transform(i_scaled).astype(np.float32)
-
-        u_ids = np.argmin(u_dists, axis=1).astype(np.int64)
-        i_ids = np.argmin(i_dists, axis=1).astype(np.int64)
-
-        u_min_dist = np.min(u_dists, axis=1, keepdims=True)
-        i_min_dist = np.min(i_dists, axis=1, keepdims=True)
-
-        # Softmax over negative distances gives crisp cluster membership confidence
-        u_soft = np.exp(-u_dists * 0.5)
-        u_soft /= np.sum(u_soft, axis=1, keepdims=True) + 1e-8
-        i_soft = np.exp(-i_dists * 0.5)
-        i_soft /= np.sum(i_soft, axis=1, keepdims=True) + 1e-8
+        u_ids, u_min_dist, u_soft = self.transform_users(user_vecs)
+        i_ids, i_min_dist, i_soft = self.transform_items(item_vecs)
 
         prior = self.cluster_affinity_prior[u_ids, i_ids][:, None]
         cluster_feats = np.hstack([u_min_dist, i_min_dist, prior, u_soft, i_soft]).astype(

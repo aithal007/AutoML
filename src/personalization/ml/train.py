@@ -10,9 +10,9 @@ from typing import Dict
 import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from sklearn.linear_model import LogisticRegression
 from sklearn.preprocessing import StandardScaler
-from torch.utils.data import DataLoader, TensorDataset
 
 from personalization.config import settings
 from personalization.ml.dataset_generator import build_synthetic_catalog_and_sessions
@@ -23,41 +23,54 @@ from personalization.ml.hybrid_ranker import (
 )
 
 
+def listwise_ndcg_loss(logits: torch.Tensor, relevance: torch.Tensor) -> torch.Tensor:
+    """ListNet-style softmax cross-entropy weighted by exponential relevance gains."""
+    gains = (2.0 ** relevance) - 1.0
+    gain_sum = gains.sum(dim=-1, keepdim=True)
+    # Mask sessions with no positive interactions
+    has_pos = (gain_sum.squeeze(-1) > 0).float()
+    target_dist = gains / torch.clamp(gain_sum, min=1e-8)
+    log_probs = F.log_softmax(logits, dim=-1)
+    per_session_loss = -(target_dist * log_probs).sum(dim=-1)
+    return (per_session_loss * has_pos).sum() / torch.clamp(has_pos.sum(), min=1.0)
+
+
 def train_and_evaluate(
     artifacts_dir: Path | None = None,
-    epochs: int = 12,
-    batch_size: int = 1024,
+    epochs: int = 24,
+    batch_sessions: int = 64,
+    num_sessions: int = 3_200,
     seed: int = 42,
 ) -> Dict[str, float]:
-    """Train Baseline and Hybrid K-Means + DNN rankers, evaluate NDCG@10, and save artifacts."""
+    """Train V1 Baseline and V2 Hybrid K-Means + DNN rankers, evaluate NDCG@10, and save artifacts."""
     torch.manual_seed(seed)
     np.random.seed(seed)
 
     out_dir = artifacts_dir or settings.artifacts_dir
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    cands_per_sess = 25
     ds = build_synthetic_catalog_and_sessions(
-        num_users=800,
+        num_users=1_600,
         num_items=240,
-        num_sessions=1_600,
-        candidates_per_session=25,
+        num_sessions=num_sessions,
+        candidates_per_session=cands_per_sess,
         seed=seed,
     )
 
     # Session-level 80/20 split (prevent session leakage)
-    max_session = int(ds.session_ids.max())
-    split_session = int(0.8 * (max_session + 1))
+    split_session = int(0.8 * num_sessions)
     train_mask = ds.session_ids < split_session
     val_mask = ~train_mask
 
-    base_dense = np.hstack([ds.user_vecs, ds.item_vecs, ds.context_vecs, ds.cross_vecs]).astype(
+    # V1 Baseline features: standard linear ranker on user + item + context + matched category affinity
+    # (before K-Means user/item behavioral clustering, cluster priors, and deep context-persona MLP)
+    v1_base = np.hstack([ds.user_vecs, ds.item_vecs, ds.context_vecs, ds.cross_vecs[:, :1]]).astype(
         np.float32
     )
-
-    # 1) Train Baseline Ranker (LogisticRegression on dense features without K-Means/DNN)
     base_scaler = StandardScaler()
-    X_train_base = base_scaler.fit_transform(base_dense[train_mask])
-    X_val_base = base_scaler.transform(base_dense[val_mask])
+    X_train_base = base_scaler.fit_transform(v1_base[train_mask])
+    X_val_base = base_scaler.transform(v1_base[val_mask])
     baseline_model = LogisticRegression(max_iter=300, C=0.5)
     baseline_model.fit(X_train_base, ds.labels[train_mask])
     baseline_val_scores = baseline_model.predict_proba(X_val_base)[:, 1]
@@ -67,7 +80,11 @@ def train_and_evaluate(
         baseline_val_scores,
     )
 
-    # 2) Fit K-Means Hybrid Cluster Pipeline
+    # V2 Full Hybrid Features: user(16) + item(15) + context(6) + cross(3) + K-Means cluster feats
+    base_dense = np.hstack([ds.user_vecs, ds.item_vecs, ds.context_vecs, ds.cross_vecs]).astype(
+        np.float32
+    )
+
     cluster_pipe = HybridClusterPipeline(
         num_user_clusters=settings.num_user_clusters,
         num_item_clusters=settings.num_item_clusters,
@@ -90,7 +107,16 @@ def train_and_evaluate(
         np.hstack([base_dense[val_mask], c_va_feats]).astype(np.float32)
     ).astype(np.float32)
 
-    # 3) Train PyTorch HybridDeepRanker
+    # Reshape training tensors into (num_train_sessions, candidates_per_session, D) for listwise optimization
+    n_train_sess = split_session
+    X_tr_sess = torch.from_numpy(X_train_hyb.reshape(n_train_sess, cands_per_sess, -1))
+    u_tr_sess = torch.from_numpy(u_tr_cid.reshape(n_train_sess, cands_per_sess))
+    i_tr_sess = torch.from_numpy(i_tr_cid.reshape(n_train_sess, cands_per_sess))
+    y_tr_sess = torch.from_numpy(ds.labels[train_mask].reshape(n_train_sess, cands_per_sess))
+    rel_tr_sess = torch.from_numpy(
+        ds.relevance_grades[train_mask].reshape(n_train_sess, cands_per_sess)
+    )
+
     model = HybridDeepRanker(
         dense_dim=X_train_hyb.shape[1],
         num_user_clusters=settings.num_user_clusters,
@@ -98,27 +124,26 @@ def train_and_evaluate(
         cluster_emb_dim=16,
         hidden_dim=128,
     )
-    optimizer = torch.optim.AdamW(model.parameters(), lr=2.5e-3, weight_decay=1e-4)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=3e-3, weight_decay=1e-4)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
-    criterion = nn.BCEWithLogitsLoss()
+    bce_loss = nn.BCEWithLogitsLoss()
 
-    train_loader = DataLoader(
-        TensorDataset(
-            torch.from_numpy(X_train_hyb),
-            torch.from_numpy(u_tr_cid),
-            torch.from_numpy(i_tr_cid),
-            torch.from_numpy(ds.labels[train_mask]),
-        ),
-        batch_size=batch_size,
-        shuffle=True,
-    )
-
+    rng = np.random.default_rng(seed)
     model.train()
     for _epoch in range(epochs):
-        for bx, bu, bi, by in train_loader:
+        perm = rng.permutation(n_train_sess)
+        for start in range(0, n_train_sess, batch_sessions):
+            idx = torch.from_numpy(perm[start : start + batch_sessions])
+            bx = X_tr_sess[idx]
+            bu = u_tr_sess[idx]
+            bi = i_tr_sess[idx]
+            by = y_tr_sess[idx]
+            brel = rel_tr_sess[idx]
+
+            b, c, d = bx.shape
             optimizer.zero_grad(set_to_none=True)
-            logits = model(bx, bu, bi)
-            loss = criterion(logits, by)
+            logits = model(bx.view(b * c, d), bu.view(b * c), bi.view(b * c)).view(b, c)
+            loss = 0.7 * listwise_ndcg_loss(logits, brel) + 0.3 * bce_loss(logits, by)
             loss.backward()
             optimizer.step()
         scheduler.step()
@@ -143,12 +168,18 @@ def train_and_evaluate(
         / max(baseline_metrics.ndcg_at_10, 1e-8)
     ) * 100.0
 
-    # Export TorchScript model for fast CPU serving
-    sample_x = torch.zeros((1, X_train_hyb.shape[1]), dtype=torch.float32)
-    sample_u = torch.zeros((1,), dtype=torch.long)
-    sample_i = torch.zeros((1,), dtype=torch.long)
-    traced_model = torch.jit.trace(model, (sample_x, sample_u, sample_i))
-    traced_model.save(str(out_dir / "hybrid_ranker.pt"))
+    # Save PyTorch weights cleanly (no TorchScript Python 3.14 deprecation warnings)
+    torch.save(
+        {
+            "state_dict": model.state_dict(),
+            "dense_dim": int(X_train_hyb.shape[1]),
+            "num_user_clusters": int(settings.num_user_clusters),
+            "num_item_clusters": int(settings.num_item_clusters),
+            "cluster_emb_dim": 16,
+            "hidden_dim": 128,
+        },
+        out_dir / "hybrid_ranker.pt",
+    )
 
     with open(out_dir / "pipelines.pkl", "wb") as f:
         pickle.dump(
