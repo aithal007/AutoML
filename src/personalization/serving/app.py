@@ -13,7 +13,11 @@ import orjson
 from fastapi import FastAPI, HTTPException, Request, Response
 from prometheus_client import CONTENT_TYPE_LATEST, Counter, Histogram, generate_latest
 
-from personalization.ab_testing.experiment_engine import assign_variant, evaluate_experiment
+from personalization.ab_testing.experiment_engine import (
+    assign_variant,
+    evaluate_experiment,
+    required_sample_size_per_arm,
+)
 from personalization.config import settings
 from personalization.schemas import (
     ABExperimentRecord,
@@ -166,6 +170,58 @@ async def rank_content(request: Request) -> Response:
     return Response(content=payload, media_type="application/json")
 
 
+@app.post("/v1/rank/batch")
+async def rank_batch(requests_list: List[RankRequest]) -> Response:
+    """Rank lock-screen feeds for a batch of up to 64 user contexts in one round-trip."""
+    if len(requests_list) > 64:
+        raise HTTPException(status_code=400, detail="Batch size cannot exceed 64 requests.")
+
+    t_start = time.perf_counter()
+    results = []
+    for req in requests_list:
+        variant = req.force_variant or assign_variant(
+            user_id=req.user_id,
+            experiment_id=settings.experiment_id,
+            treatment_ratio=settings.traffic_split_treatment,
+        )
+        candidate_ids = req.candidate_item_ids or state.engine.default_candidate_ids(
+            settings.candidate_pool_size
+        )
+        user_feat, item_feats, redis_ms = await state.feature_store.get_user_and_items(
+            user_id=req.user_id,
+            item_ids=candidate_ids,
+        )
+        t_inf0 = time.perf_counter()
+        ranked = state.engine.rank_raw(
+            user=user_feat,
+            items=item_feats,
+            device_tier=req.device_tier,
+            network_type=req.network_type,
+            hour_of_day=req.hour_of_day,
+            variant=variant,
+            top_k=req.top_k,
+        )
+        inf_ms = (time.perf_counter() - t_inf0) * 1000.0
+        (_REQ_COUNT_TREATMENT if variant == "treatment" else _REQ_COUNT_CONTROL).inc()
+        results.append(
+            {
+                "request_id": f"{_REQ_PREFIX}{next(_REQ_SEQ):012x}",
+                "user_id": req.user_id,
+                "experiment_id": settings.experiment_id,
+                "variant": variant,
+                "items": ranked,
+                "redis_fetch_ms": round(redis_ms, 3),
+                "inference_ms": round(inf_ms, 3),
+            }
+        )
+
+    total_ms = (time.perf_counter() - t_start) * 1000.0
+    return Response(
+        content=orjson.dumps({"count": len(results), "total_latency_ms": round(total_ms, 3), "results": results}),
+        media_type="application/json",
+    )
+
+
 @app.post("/v1/events")
 async def ingest_event(event: LockScreenEvent) -> Dict[str, str]:
     """Direct HTTP event ingestion fallback updating Redis online counters."""
@@ -180,6 +236,46 @@ async def ingest_event(event: LockScreenEvent) -> Dict[str, str]:
     user_feat.updated_at_ms = event.timestamp_ms
     await state.feature_store.upsert_user(user_feat)
     return {"status": "accepted", "event_id": event.event_id}
+
+
+@app.post("/v1/experiments/record")
+async def record_experiment_observation(record: ABExperimentRecord) -> Dict[str, int]:
+    """Stream an observed session metric into the live automated A/B experiment buffer."""
+    state.ab_records.append(record)
+    return {"total_records": len(state.ab_records)}
+
+
+@app.get("/v1/experiments/status")
+async def experiment_status() -> Dict[str, object]:
+    """Report current A/B sample counts and statistical power readiness."""
+    ctrl_n = sum(1 for r in state.ab_records if r.variant == "control")
+    trt_n = sum(1 for r in state.ab_records if r.variant == "treatment")
+    target_per_arm = required_sample_size_per_arm(
+        baseline_mean=0.55,
+        baseline_std=0.22,
+        mde_relative_pct=5.0,
+        alpha=settings.ab_significance_alpha,
+    )
+    return {
+        "experiment_id": settings.experiment_id,
+        "control_n": ctrl_n,
+        "treatment_n": trt_n,
+        "required_per_arm_for_5pct_mde": target_per_arm,
+        "ready_for_evaluation": ctrl_n >= 2 and trt_n >= 2,
+    }
+
+
+@app.post("/v1/experiments/auto-evaluate", response_model=ABReport)
+async def auto_evaluate_ab() -> ABReport:
+    """Automatically evaluate buffered online A/B observations with SRM + CUPED."""
+    if len(state.ab_records) < 4:
+        raise HTTPException(status_code=400, detail="Need at least 4 buffered experiment records.")
+    return evaluate_experiment(
+        experiment_id=settings.experiment_id,
+        records=state.ab_records,
+        expected_treatment_ratio=settings.traffic_split_treatment,
+        alpha=settings.ab_significance_alpha,
+    )
 
 
 @app.post("/v1/experiments/evaluate", response_model=ABReport)

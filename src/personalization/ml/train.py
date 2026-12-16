@@ -37,7 +37,7 @@ def listwise_ndcg_loss(logits: torch.Tensor, relevance: torch.Tensor) -> torch.T
 
 def train_and_evaluate(
     artifacts_dir: Path | None = None,
-    epochs: int = 24,
+    epochs: int = 20,
     batch_sessions: int = 64,
     num_sessions: int = 3_200,
     seed: int = 42,
@@ -122,9 +122,9 @@ def train_and_evaluate(
         num_user_clusters=settings.num_user_clusters,
         num_item_clusters=settings.num_item_clusters,
         cluster_emb_dim=16,
-        hidden_dim=128,
+        hidden_dim=96,
     )
-    optimizer = torch.optim.AdamW(model.parameters(), lr=3e-3, weight_decay=1e-4)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=2.5e-3, weight_decay=5e-5)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
     bce_loss = nn.BCEWithLogitsLoss()
 
@@ -163,9 +163,57 @@ def train_and_evaluate(
         hybrid_val_scores,
     )
 
+    # Ablation: DNN-Only (without K-Means user/item cluster embeddings or cluster priors)
+    dnn_only_scaler = StandardScaler()
+    X_tr_dnn = dnn_only_scaler.fit_transform(base_dense[train_mask]).astype(np.float32)
+    X_va_dnn = dnn_only_scaler.transform(base_dense[val_mask]).astype(np.float32)
+    X_tr_dnn_sess = torch.from_numpy(X_tr_dnn.reshape(n_train_sess, cands_per_sess, -1))
+    zeros_tr = torch.zeros((n_train_sess, cands_per_sess), dtype=torch.long)
+
+    dnn_only_model = HybridDeepRanker(
+        dense_dim=X_tr_dnn.shape[1],
+        num_user_clusters=1,
+        num_item_clusters=1,
+        cluster_emb_dim=4,
+        hidden_dim=96,
+    )
+    dnn_opt = torch.optim.AdamW(dnn_only_model.parameters(), lr=2.5e-3, weight_decay=5e-5)
+    dnn_only_model.train()
+    for _epoch in range(max(6, epochs // 2)):
+        perm = rng.permutation(n_train_sess)
+        for start in range(0, n_train_sess, batch_sessions):
+            idx = torch.from_numpy(perm[start : start + batch_sessions])
+            bx = X_tr_dnn_sess[idx]
+            by = y_tr_sess[idx]
+            brel = rel_tr_sess[idx]
+            b, c, d = bx.shape
+            dnn_opt.zero_grad(set_to_none=True)
+            logits = dnn_only_model(
+                bx.view(b * c, d), zeros_tr[:b].reshape(-1), zeros_tr[:b].reshape(-1)
+            ).view(b, c)
+            loss = 0.7 * listwise_ndcg_loss(logits, brel) + 0.3 * bce_loss(logits, by)
+            loss.backward()
+            dnn_opt.step()
+
+    dnn_only_model.eval()
+    with torch.inference_mode():
+        zeros_va = torch.zeros(X_va_dnn.shape[0], dtype=torch.long)
+        dnn_only_scores = torch.sigmoid(
+            dnn_only_model(torch.from_numpy(X_va_dnn), zeros_va, zeros_va)
+        ).numpy()
+    dnn_only_metrics = evaluate_ranking_sessions(
+        ds.session_ids[val_mask],
+        ds.relevance_grades[val_mask],
+        dnn_only_scores,
+    )
+
     ndcg10_lift_pct = (
         (hybrid_metrics.ndcg_at_10 - baseline_metrics.ndcg_at_10)
         / max(baseline_metrics.ndcg_at_10, 1e-8)
+    ) * 100.0
+    kmeans_ablation_lift_pct = (
+        (hybrid_metrics.ndcg_at_10 - dnn_only_metrics.ndcg_at_10)
+        / max(dnn_only_metrics.ndcg_at_10, 1e-8)
     ) * 100.0
 
     # Save PyTorch weights cleanly (no TorchScript Python 3.14 deprecation warnings)
@@ -176,7 +224,7 @@ def train_and_evaluate(
             "num_user_clusters": int(settings.num_user_clusters),
             "num_item_clusters": int(settings.num_item_clusters),
             "cluster_emb_dim": 16,
-            "hidden_dim": 128,
+            "hidden_dim": 96,
         },
         out_dir / "hybrid_ranker.pt",
     )
@@ -203,10 +251,12 @@ def train_and_evaluate(
         "baseline_ndcg_at_5": round(baseline_metrics.ndcg_at_5, 5),
         "baseline_ndcg_at_10": round(baseline_metrics.ndcg_at_10, 5),
         "baseline_mrr_at_10": round(baseline_metrics.mrr_at_10, 5),
+        "dnn_only_ndcg_at_10": round(dnn_only_metrics.ndcg_at_10, 5),
         "hybrid_ndcg_at_5": round(hybrid_metrics.ndcg_at_5, 5),
         "hybrid_ndcg_at_10": round(hybrid_metrics.ndcg_at_10, 5),
         "hybrid_mrr_at_10": round(hybrid_metrics.mrr_at_10, 5),
         "ndcg_at_10_relative_lift_pct": round(ndcg10_lift_pct, 2),
+        "kmeans_ablation_lift_pct": round(kmeans_ablation_lift_pct, 2),
         "num_train_rows": int(train_mask.sum()),
         "num_val_rows": int(val_mask.sum()),
     }

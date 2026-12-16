@@ -52,3 +52,36 @@ async def test_fastapi_rank_health_and_events(tmp_path, monkeypatch):
             metrics_resp = await client.get("/metrics")
             assert metrics_resp.status_code == 200
             assert "personalization_rank_requests_total" in metrics_resp.text
+
+            batch_resp = await client.post(
+                "/v1/rank/batch",
+                json=[
+                    {"user_id": "u_000001", "top_k": 5},
+                    {"user_id": "u_000002", "top_k": 5},
+                ],
+            )
+            assert batch_resp.status_code == 200
+            assert batch_resp.json()["count"] == 2
+
+            for idx in range(6):
+                variant = "control" if idx % 2 == 0 else "treatment"
+                rec_resp = await client.post(
+                    "/v1/experiments/record",
+                    json={
+                        "user_id": f"u_exp_{idx}",
+                        "variant": variant,
+                        "pre_experiment_ctr": 0.08,
+                        "ndcg_at_10": 0.55 if variant == "control" else 0.72,
+                        "ctr": 0.10 if variant == "control" else 0.14,
+                        "dwell_time_ms": 2200.0,
+                    },
+                )
+                assert rec_resp.status_code == 200
+
+            status_resp = await client.get("/v1/experiments/status")
+            assert status_resp.status_code == 200
+            assert status_resp.json()["ready_for_evaluation"] is True
+
+            auto_resp = await client.post("/v1/experiments/auto-evaluate")
+            assert auto_resp.status_code == 200
+            assert auto_resp.json()["decision"] == "PROMOTE"

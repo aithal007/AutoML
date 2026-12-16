@@ -9,6 +9,8 @@ from personalization.ab_testing.experiment_engine import (
     assign_variant,
     check_sample_ratio_mismatch,
     evaluate_experiment,
+    obrien_fleming_alpha,
+    required_sample_size_per_arm,
 )
 from personalization.schemas import ABExperimentRecord
 
@@ -67,3 +69,18 @@ def test_evaluate_experiment_promotes_significant_lift():
     assert report.statistically_significant
     assert report.decision == "PROMOTE"
     assert report.ndcg_relative_lift_pct > 10.0
+
+
+def test_power_and_sequential_alpha():
+    n_req = required_sample_size_per_arm(
+        baseline_mean=0.55,
+        baseline_std=0.20,
+        mde_relative_pct=10.0,
+        alpha=0.05,
+        power=0.80,
+    )
+    assert 100 < n_req < 500
+    a_early = obrien_fleming_alpha(0.25, overall_alpha=0.05)
+    a_final = obrien_fleming_alpha(1.0, overall_alpha=0.05)
+    assert a_early < 0.001
+    assert np.isclose(a_final, 0.05, atol=1e-4)

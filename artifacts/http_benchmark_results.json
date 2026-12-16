@@ -4,9 +4,9 @@
   "total_concurrency": 36,
   "requests_completed": 30000,
   "errors": 0,
-  "elapsed_seconds": 11.788,
-  "http_tps": 2545.06,
-  "http_p50_ms": 11.493,
-  "http_p95_ms": 26.968,
-  "http_p99_ms": 37.194
+  "elapsed_seconds": 5.916,
+  "http_tps": 5071.27,
+  "http_p50_ms": 5.602,
+  "http_p95_ms": 13.324,
+  "http_p99_ms": 21.933
 }

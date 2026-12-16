@@ -54,6 +54,34 @@ def apply_cuped(
     return metric - theta * (covariate - float(np.mean(covariate)))
 
 
+def required_sample_size_per_arm(
+    baseline_mean: float,
+    baseline_std: float,
+    mde_relative_pct: float = 5.0,
+    alpha: float = 0.05,
+    power: float = 0.80,
+) -> int:
+    """Compute minimum per-arm sample size for a two-sided test at given MDE and power."""
+    mde_abs = abs(baseline_mean * (mde_relative_pct / 100.0))
+    if mde_abs <= 1e-12 or baseline_std <= 1e-12:
+        return 100
+    z_alpha = float(stats.norm.ppf(1.0 - alpha / 2.0))
+    z_beta = float(stats.norm.ppf(power))
+    n = 2.0 * ((z_alpha + z_beta) * baseline_std / mde_abs) ** 2
+    return int(np.ceil(n))
+
+
+def obrien_fleming_alpha(
+    information_fraction: float,
+    overall_alpha: float = 0.05,
+) -> float:
+    """Compute O'Brien-Fleming sequential stopping boundary alpha for interim peeks."""
+    t = float(np.clip(information_fraction, 0.05, 1.0))
+    z_overall = float(stats.norm.ppf(1.0 - overall_alpha / 2.0))
+    z_boundary = z_overall / np.sqrt(t)
+    return float(2.0 * (1.0 - stats.norm.cdf(z_boundary)))
+
+
 def evaluate_experiment(
     experiment_id: str,
     records: Sequence[ABExperimentRecord],

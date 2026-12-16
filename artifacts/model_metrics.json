@@ -2,10 +2,12 @@
   "baseline_ndcg_at_5": 0.48136,
   "baseline_ndcg_at_10": 0.54165,
   "baseline_mrr_at_10": 0.72108,
-  "hybrid_ndcg_at_5": 0.66507,
-  "hybrid_ndcg_at_10": 0.69704,
-  "hybrid_mrr_at_10": 0.81749,
-  "ndcg_at_10_relative_lift_pct": 28.69,
+  "dnn_only_ndcg_at_10": 0.71052,
+  "hybrid_ndcg_at_5": 0.6718,
+  "hybrid_ndcg_at_10": 0.71176,
+  "hybrid_mrr_at_10": 0.8178,
+  "ndcg_at_10_relative_lift_pct": 31.41,
+  "kmeans_ablation_lift_pct": 0.18,
   "num_train_rows": 64000,
   "num_val_rows": 16000
 }
