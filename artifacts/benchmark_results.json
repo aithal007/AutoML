@@ -1,0 +1,54 @@
+{
+  "ml_training_evaluation": {
+    "baseline_ndcg_at_5": 0.67598,
+    "baseline_ndcg_at_10": 0.73407,
+    "baseline_mrr_at_10": 0.81664,
+    "hybrid_ndcg_at_5": 0.7738,
+    "hybrid_ndcg_at_10": 0.79508,
+    "hybrid_mrr_at_10": 0.89568,
+    "ndcg_at_10_relative_lift_pct": 8.31,
+    "num_train_rows": 32000,
+    "num_val_rows": 8000
+  },
+  "streaming_producer_benchmark": {
+    "events_generated": 50000,
+    "events_delivered": 50000,
+    "elapsed_seconds": 0.2282,
+    "throughput_events_per_sec": 219093.09
+  },
+  "ab_testing_report": {
+    "experiment_id": "hybrid_ranker_v2_vs_baseline",
+    "control_n": 1065,
+    "treatment_n": 934,
+    "srm_p_value": 0.00339,
+    "srm_passed": true,
+    "control_ndcg_mean": 0.73029,
+    "treatment_ndcg_mean": 0.76107,
+    "ndcg_relative_lift_pct": 4.21,
+    "cuped_ndcg_lift_pct": 4.16,
+    "p_value_ndcg": 0.00020358380499388513,
+    "cuped_p_value_ndcg": 0.00024130408003264408,
+    "ci_95_lower_pct": 1.95,
+    "ci_95_upper_pct": 6.38,
+    "control_ctr_mean": 0.13665,
+    "treatment_ctr_mean": 0.14527,
+    "ctr_relative_lift_pct": 6.31,
+    "p_value_ctr": 6.702335943057428e-06,
+    "statistically_significant": true,
+    "decision": "PROMOTE",
+    "summary": "Treatment improved NDCG@10 by +4.21% (CUPED +4.16%, p=2.413e-04). Safe to promote."
+  },
+  "serving_latency_benchmark": {
+    "requests": 1000,
+    "concurrency": 32,
+    "elapsed_seconds": 3.911,
+    "single_process_asgi_tps": 255.66,
+    "redis_fetch_p50_ms": 0.185,
+    "redis_fetch_p99_ms": 0.673,
+    "inference_p50_ms": 2.505,
+    "inference_p99_ms": 5.907,
+    "e2e_p50_ms": 2.775,
+    "e2e_p95_ms": 5.398,
+    "e2e_p99_ms": 6.235
+  }
+}

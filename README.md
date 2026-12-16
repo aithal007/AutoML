@@ -1,101 +1,108 @@
-# Smart Data Preprocessor
+# Real-Time Content Personalization Engine
 
-## How to Run This Product
+Production-style real-time lock-screen content personalization platform built with **Apache Spark Structured Streaming (PySpark)**, **Apache Kafka**, **PyTorch**, **Scikit-learn (K-Means)**, **Redis**, **FastAPI**, and **Docker Compose**.
 
-1. **Clone the repository:**
-   ```sh
-   git clone <your-repo-url>
-   cd SmartDataPreprocessor/SmartDataPreprocessor
-   ```
-2. **Install dependencies:**
-   - It is recommended to use a virtual environment (venv or conda).
-   - Install required packages:
-     ```sh
-     pip install -r requirements.txt
-     ```
-     *(If requirements.txt is not present, install: Flask, pandas, numpy, scikit-learn)*
-     ```sh
-     pip install flask pandas numpy scikit-learn
-     ```
-3. **Run the application:**
-   ```sh
-   python main.py
-   ```
-   - The app will be available at [http://127.0.0.1:5000](http://127.0.0.1:5000)
-4. **Open your browser:**
-   - Go to [http://127.0.0.1:5000](http://127.0.0.1:5000)
-   - Upload your CSV, select options, preprocess, and download your cleaned data!
+> **Note:** The previous repository project (*Smart Data Preprocessor*) is preserved on the [`archive/smart-data-preprocessor`](https://github.com/aithal007/AutoML/tree/archive/smart-data-preprocessor) branch.
 
 ---
 
-## Overview
+## Architecture
 
-Smart Data Preprocessor is a full-stack AI-powered web application that automates machine learning data preprocessing. Users can upload raw CSV datasets and receive intelligently processed data ready for ML model training. The application automatically detects column types, handles missing values, scales numerical features, encodes categorical variables, and now provides advanced options for missing value handling and column selection.
+```mermaid
+flowchart LR
+    P["Kafka Event Producer<br/>(orjson + LZ4 batching)"] -->|"lockscreen.events"| K["Apache Kafka (KRaft)"]
+    K -->|"Structured Streaming<br/>2m Watermark + Checkpoints"| S["PySpark Streaming Pipeline"]
+    S -->|"Malformed JSON"| DLQ["Kafka DLQ Topic"]
+    S -->|"Parquet Sink"| PQ["Offline Feature Store<br/>(Parquet Snapshots)"]
+    S -->|"foreachBatch Pipeline"| R["Redis Online Feature Store<br/>(feat:user / feat:item)"]
 
-## Key Features (2024 Update)
+    TR["Offline Training<br/>(K-Means + PyTorch DNN)"] -->|"TorchScript + Pipelines"| API["FastAPI Serving Microservice<br/>(/v1/rank, /v1/events, /metrics)"]
+    R -->|"MGET Sub-5ms Fetch"| API
+    API -->|"Deterministic Hash Split"| AB["Automated A/B Engine<br/>(SRM + CUPED + Welch t-test)"]
+    API -->|"Prometheus Metrics"| PROM["Prometheus"]
+```
 
-- **Automatic Column Type Detection**: Identifies numerical, categorical, datetime, and constant columns.
-- **Missing Value Handling**: 
-  - Users can choose to **impute** missing values (mean for numerical, mode for categorical) or **delete rows** containing any NaN values.
-  - The app displays the total number of missing values and affected rows before preprocessing.
-  - If all rows would be dropped, a clear error is shown.
-- **Target and Serial/ID Column Selection**:
-  - After upload, users can select which column is the target (to predict) and which is a serial/ID column (optional).
-  - These columns are excluded from all preprocessing (scaling, encoding, imputation) and added back to the output as-is.
-- **Preprocessing Pipeline**: Uses scikit-learn's ColumnTransformer for:
-  - Scaling numerical features (StandardScaler)
-  - Encoding categorical features (OneHotEncoder)
-  - Imputation or row deletion as chosen by the user
-- **Detailed Preprocessing Summary**: Shows a preview of the processed data, a summary of all steps, and warnings if rows were dropped.
-- **Modern, Responsive UI**: Built with Bootstrap, Font Awesome, and custom JavaScript for a smooth workflow.
+---
 
-## System Architecture
+## Core Components
 
-### Backend
-- **Framework**: Flask (Python 3.11)
-- **Core Engine**: `DataCleaner` class in `automl_engine.py`
-- **File Handling**: Secure uploads, size limits, and safe storage
+### 1. Streaming Ingestion & Feature Pipeline (`src/personalization/streaming/`)
+- **`event_producer.py`**: Vectorized lock-screen interaction event generator (`impression`, `click`, `dwell`, `dismiss`, `share`) with `orjson` serialization, LZ4 compression, and 256 KB producer batching.
+- **`spark_streaming_pipeline.py`**: Fault-tolerant **PySpark Structured Streaming** job reading from Kafka (`lockscreen.events`), enforcing explicit schema validation, routing malformed records to `lockscreen.events.dlq`, computing 15-minute sliding-window (1-minute slide) watermarked user and item aggregations, and writing dual sinks:
+  - **Online:** Pipelined upserts into **Redis** via `foreachBatch`
+  - **Offline:** Partitioned **Parquet** snapshots with checkpoint recovery
 
-### Frontend
-- **Template Engine**: Jinja2 with Bootstrap-based UI
-- **JavaScript**: Handles file upload, user options, and dynamic updates
-- **User Workflow**:
-  1. Upload CSV file
-  2. See dataset info and missing value stats
-  3. Select target and serial/ID columns
-  4. Choose how to handle missing values (impute or delete)
-  5. Run preprocessing and preview/download results
+### 2. Hybrid K-Means + PyTorch Ranker (`src/personalization/ml/`)
+- **`feature_engineering.py`**: Unified online/offline feature builders (16-D user behavioral vector, 15-D item content vector, 6-D cyclical/device/network context vector, and explicit cross-features).
+- **`hybrid_ranker.py`**:
+  - **Stage 1 (`HybridClusterPipeline`)**: `MiniBatchKMeans` clustering across user behavioral segments (`16` clusters) and content items (`12` clusters) producing cluster IDs, centroid distances, membership probabilities, and empirical cluster-to-cluster engagement priors.
+  - **Stage 2 (`HybridDeepRanker`)**: PyTorch neural ranker combining learned user/item cluster embeddings, elementwise interaction embeddings, and pre-norm residual MLP blocks (`LayerNorm` + `SiLU`), exported via TorchScript (`artifacts/hybrid_ranker.pt`) for low-latency CPU serving.
+- **`train.py`**: Trains a Logistic Regression baseline vs. the Hybrid K-Means + PyTorch Ranker on session-split data and logs `NDCG@5`, `NDCG@10`, `MRR@10`, and relative lift.
 
-## Data Flow
+### 3. Automated A/B Testing (`src/personalization/ab_testing/`)
+- **`experiment_engine.py`**:
+  - Deterministic SHA-256 user bucketing (`assign_variant`)
+  - **Sample Ratio Mismatch (SRM)** detection via Pearson chi-square test
+  - **CUPED** variance reduction using pre-experiment user CTR covariates
+  - Welch's two-sample *t*-test with 95% confidence intervals and automated rollout verdicts (`PROMOTE`, `HOLD`, `ROLLBACK_SRM`, `ROLLBACK_REGRESSION`)
 
-1. **File Upload**: User uploads CSV file through web interface
-2. **Validation**: Server validates file type, size, and format
-3. **Type Detection**: AutoML engine analyzes and classifies all columns
-4. **User Options**: User selects target/serial columns and NaN handling strategy
-5. **Preprocessing**: Automated cleaning pipeline processes the data
-6. **Summary Generation**: System creates detailed preprocessing report and warnings
-7. **Output**: User receives processed data preview and download link
+### 4. FastAPI & Redis Serving Stack (`src/personalization/serving/`)
+- **`feature_store.py`**: Async `redis.asyncio` client with connection pooling, pipelined `MGET`, `orjson` decoding, and short-TTL hot item caching (with `fakeredis` mode for local/CI execution).
+- **`inference.py` & `app.py`**: FastAPI service exposing `/v1/rank`, `/v1/events`, `/v1/experiments/evaluate`, `/health`, and Prometheus `/metrics`.
 
-## Example Workflow
+---
 
-1. **Upload**: Drag and drop or select your CSV file.
-2. **Review**: Instantly see how many missing values and which columns are present.
-3. **Select Columns**: Choose your target (prediction) column and serial/ID column (if any).
-4. **Handle NaNs**: Decide whether to impute missing values or delete rows with NaNs.
-5. **Preprocess**: Click "Run Preprocessing" to clean your data. If rows are dropped, you'll see a warning.
-6. **Download**: Preview the cleaned data and download the processed CSV for ML modeling.
+## Verified Local Benchmark & Test Results
 
-## External Dependencies
+All results below were measured locally via `benchmarks/run_benchmarks.py` and `pytest` (`artifacts/benchmark_results.json`):
 
-- **Flask**: Web framework
-- **Pandas**: Data manipulation
-- **NumPy**: Numerical computing
-- **Scikit-learn**: Preprocessing tools
-- **Bootstrap**: Responsive UI
-- **Font Awesome**: Icons
+| Benchmark | Measured Result |
+| :--- | :--- |
+| **Streaming Event Serialization & Batching** (50,000 events, mocked broker stub) | **219,093.09 events/sec** (`0.2282s` total) |
+| **Baseline Ranker (`LogisticRegression`)** (8,000 validation rows) | `NDCG@5 = 0.67598`, `NDCG@10 = 0.73407`, `MRR@10 = 0.81664` |
+| **Hybrid K-Means + PyTorch Ranker** (8,000 validation rows) | `NDCG@5 = 0.77380`, `NDCG@10 = 0.79508`, `MRR@10 = 0.89568` (**+8.31% NDCG@10 lift**) |
+| **A/B Evaluation (2,000 sessions, 1,065 control / 934 treatment)** | `SRM passed` (`p = 0.00339`), NDCG@10 lift **+4.21%** (`CUPED +4.16%`, `p = 2.413e-04`), Decision: **`PROMOTE`** |
+| **Redis Feature Fetch (`MGET`, 50 items + 1 user, `fakeredis` backend)** | **p50 = 0.185 ms**, **p99 = 0.673 ms** |
+| **FastAPI `/v1/rank` End-to-End Latency** (1,000 requests @ concurrency 32, single-process ASGI) | **p50 = 2.775 ms**, **p95 = 5.398 ms**, **p99 = 6.235 ms** (`255.66 TPS` single-process) |
+| **Test Suite (`pytest tests/ -v`)** | **12 passed, 1 skipped** (Windows local Spark JVM test runs in Ubuntu CI/Docker) |
 
+---
 
-## Usage Notes
-- For best results, ensure your CSV has clear column headers.
-- If you have a serial/ID column, select it so it is not altered during preprocessing.
-- If all rows have missing values, choose imputation or clean your data before upload.
+## Quickstart
+
+### Local Training, Benchmarks, and Tests
+```bash
+pip install -r requirements.txt
+pip install -e .
+
+# Train models and run full benchmark suite
+python benchmarks/run_benchmarks.py
+
+# Run unit and integration tests
+pytest tests/ -v
+```
+
+### Run API Server Locally (with FakeRedis fallback)
+```bash
+set PC_ENGINE_USE_FAKEREDIS=true
+uvicorn personalization.serving.app:app --host 0.0.0.0 --port 8000
+```
+
+### Full Containerized Stack (Kafka + Redis + Spark Streaming + FastAPI + Prometheus)
+```bash
+docker compose up --build -d
+curl http://localhost:8000/health
+```
+
+### Example Ranking Request
+```bash
+curl -X POST http://localhost:8000/v1/rank \
+  -H "Content-Type: application/json" \
+  -d '{
+    "user_id": "u_000001",
+    "top_k": 10,
+    "device_tier": 2,
+    "network_type": 2,
+    "hour_of_day": 9
+  }'
+```
